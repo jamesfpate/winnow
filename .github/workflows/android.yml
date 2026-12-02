@@ -1,0 +1,111 @@
+name: Android
+
+# Push to main or flutter: debug APK ("Winnow dev", installs next to the release) as a workflow artifact.
+# Tag v*: signed release APK attached to a GitHub release, which Obtainium installs and updates.
+on:
+  push:
+    branches: [main, flutter]
+    tags: ['v*']
+    # A push that only changes the website, notes or store images doesn't need app builds (tags always build).
+    paths-ignore: ['site/**', 'store/**', '.local/**', '**.md']
+  workflow_dispatch:
+
+# A newer push to a branch replaces an older build of it still waiting or running; release tags each build in full.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # In this private repo: the homelab's runner (no Actions minutes), where Flutter runs in the cirruslabs image (it has
+    # the Android SDK) with persistent caches; the runner's work folder has the same path on the host, so the container
+    # sees the checkout. In the public repo (the export copies this file): GitHub's runner, Java and Flutter set up below.
+    runs-on: ${{ github.repository == 'jamesfpate/winnow-desktop' && fromJSON('["self-hosted", "homelab"]') || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        if: github.repository != 'jamesfpate/winnow-desktop'
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - uses: subosito/flutter-action@v2
+        if: github.repository != 'jamesfpate/winnow-desktop'
+        with:
+          flutter-version: 3.44.0
+          channel: stable
+          cache: true
+
+      # $F is the Flutter command for the rest of the job.
+      - name: Flutter
+        run: |
+          if [[ "$GITHUB_REPOSITORY" == jamesfpate/winnow-desktop ]]; then
+            w=/mnt/apps/appdata/github-runner
+            echo "F=docker run --rm -v $w/work:$w/work -v $w/pub-cache:/root/.pub-cache -v $w/gradle:/root/.gradle -w $GITHUB_WORKSPACE -e WINNOW_KEYSTORE_FILE -e WINNOW_KEYSTORE_PASSWORD -e WINNOW_KEY_ALIAS ghcr.io/cirruslabs/flutter:3.44.0 flutter" >> "$GITHUB_ENV"
+          else
+            echo "F=flutter" >> "$GITHUB_ENV"
+          fi
+
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            name="${GITHUB_REF_NAME#v}"
+            IFS=. read -r major minor patch <<< "$name"
+            code=$(( major * 10000 + minor * 100 + patch ))
+          else
+            name="0.0.0-dev.${GITHUB_RUN_NUMBER}"
+            code=$GITHUB_RUN_NUMBER
+          fi
+          echo "WINNOW_VERSION_NAME=$name" >> "$GITHUB_ENV"
+          echo "WINNOW_VERSION_CODE=$code" >> "$GITHUB_ENV"
+
+      - run: $F pub get
+      - run: $F analyze
+
+      - name: Debug APK
+        if: github.ref_type != 'tag'
+        run: >
+          $F build apk --debug --build-name "$WINNOW_VERSION_NAME" --build-number "$WINNOW_VERSION_CODE"
+          --dart-define WINNOW_VERSION="$WINNOW_VERSION_NAME"
+          --dart-define ONEDRIVE_CLIENT_ID="${{ vars.ONEDRIVE_CLIENT_ID }}" --dart-define DROPBOX_APP_KEY="${{ vars.DROPBOX_APP_KEY }}"
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: winnow-dev-${{ env.WINNOW_VERSION_CODE }}
+          path: build/app/outputs/flutter-apk/app-debug.apk
+
+      - name: Release APK
+        if: github.ref_type == 'tag'
+        env:
+          WINNOW_KEYSTORE_BASE64: ${{ secrets.WINNOW_KEYSTORE_BASE64 }}
+          WINNOW_KEYSTORE_PASSWORD: ${{ secrets.WINNOW_KEYSTORE_PASSWORD }}
+          WINNOW_KEY_ALIAS: ${{ secrets.WINNOW_KEY_ALIAS }}
+        run: |
+          export WINNOW_KEYSTORE_FILE="$RUNNER_TEMP/winnow.jks"
+          echo "$WINNOW_KEYSTORE_BASE64" | base64 -d > "$WINNOW_KEYSTORE_FILE"
+          # A native asset (sqlite3's prebuilt library) is downloaded during the build, and that download sometimes
+          # comes back wrong (its checksum fails); once more fixes it.
+          again() { "$@" || { echo "::warning::build failed, retrying once"; "$@"; }; }
+          again $F build apk --release --build-name "$WINNOW_VERSION_NAME" --build-number "$WINNOW_VERSION_CODE" \
+            --dart-define WINNOW_VERSION="$WINNOW_VERSION_NAME" \
+            --dart-define ONEDRIVE_CLIENT_ID="${{ vars.ONEDRIVE_CLIENT_ID }}" --dart-define DROPBOX_APP_KEY="${{ vars.DROPBOX_APP_KEY }}"
+          mv build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/winnow-$WINNOW_VERSION_NAME.apk"
+          # The same build as an app bundle, for the Play Store (signed with the same key, the upload key there).
+          again $F build appbundle --release --build-name "$WINNOW_VERSION_NAME" --build-number "$WINNOW_VERSION_CODE" \
+            --dart-define WINNOW_VERSION="$WINNOW_VERSION_NAME" \
+            --dart-define ONEDRIVE_CLIENT_ID="${{ vars.ONEDRIVE_CLIENT_ID }}" --dart-define DROPBOX_APP_KEY="${{ vars.DROPBOX_APP_KEY }}"
+          mv build/app/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/winnow-$WINNOW_VERSION_NAME.aab"
+
+      - uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        with:
+          files: |
+            ${{ runner.temp }}/winnow-${{ env.WINNOW_VERSION_NAME }}.apk
+            ${{ runner.temp }}/winnow-${{ env.WINNOW_VERSION_NAME }}.aab
+          generate_release_notes: true
